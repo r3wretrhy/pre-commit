@@ -3,7 +3,10 @@ from __future__ import annotations
 import contextlib
 import itertools
 import os.path
+import shlex
 import shutil
+import stat
+import sys
 
 import pytest
 import re_assert
@@ -446,3 +449,225 @@ def test_failed_diff_does_not_discard_changes(in_git_dir, patch_dir):
     for i in range(3):
         with open(str(i)) as f:
             assert f.read() == 'new contents'
+
+
+def _crypt_filter(tmpdir):
+    """Clean filter that makes blob contents binary, like git-crypt."""
+    clean = tmpdir.join('clean.py')
+    smudge = tmpdir.join('smudge.py')
+    clean.write(
+        'import sys\n'
+        'data = sys.stdin.buffer.read()\n'
+        'sys.stdout.buffer.write(b"\\0" + data)\n',
+    )
+    smudge.write(
+        'import sys\n'
+        'data = sys.stdin.buffer.read()\n'
+        'sys.stdout.buffer.write(data[1:] if data[:1] == b"\\0" else data)\n',
+    )
+    py = shlex.quote(sys.executable)
+    cmd_output(
+        'git', 'config', 'filter.crypt.clean',
+        f'{py} {shlex.quote(clean.strpath)}',
+    )
+    cmd_output(
+        'git', 'config', 'filter.crypt.smudge',
+        f'{py} {shlex.quote(smudge.strpath)}',
+    )
+    cmd_output('git', 'config', 'filter.crypt.required', 'true')
+
+
+def test_smudge_filter_binary_unstaged_restored(in_git_dir, patch_dir, tmpdir):
+    """Regression test for git-crypt stashing unstaged filtered files.
+
+    `git diff-index --binary` emits a patch `git apply` rejects when the
+    clean filter output is binary ("creates incorrect result").
+    """
+    _crypt_filter(tmpdir)
+    os.makedirs('secrets')
+    with open('.gitattributes', 'w') as f:
+        f.write('secrets/* filter=crypt\n')
+    secret = 'secrets/my file.txt'
+    with open(secret, 'w') as f:
+        f.write('hello world\n')
+    with open('notes.txt', 'w') as f:
+        f.write('staged notes\n')
+    cmd_output('git', 'add', '.gitattributes', secret, 'notes.txt')
+    # clean filter must actually have changed the staged blob
+    staged_blob = cmd_output('git', 'cat-file', '-p', f':{secret}')[1]
+    assert staged_blob.startswith('\0')
+
+    with open(secret, 'wb') as f:
+        f.write(b'')
+    with open('notes.txt', 'w') as f:
+        f.write('unstaged notes\n')
+
+    with staged_files_only(patch_dir):
+        with open(secret, 'rb') as f:
+            assert f.read() == b'hello world\n'
+        with open('notes.txt', 'rb') as f:
+            assert f.read() == b'staged notes\n'
+
+    with open(secret, 'rb') as f:
+        assert f.read() == b''
+    with open('notes.txt', 'rb') as f:
+        assert f.read() == b'unstaged notes\n'
+
+
+def test_smudge_filter_deleted_file_restored(in_git_dir, patch_dir, tmpdir):
+    _crypt_filter(tmpdir)
+    with open('.gitattributes', 'w') as f:
+        f.write('secret filter=crypt\n')
+    with open('secret', 'w') as f:
+        f.write('keep me\n')
+    cmd_output('git', 'add', '.gitattributes', 'secret')
+    assert cmd_output('git', 'cat-file', '-p', ':secret')[1].startswith('\0')
+    os.remove('secret')
+
+    with staged_files_only(patch_dir):
+        with open('secret', 'rb') as f:
+            assert f.read() == b'keep me\n'
+
+    assert not os.path.exists('secret')
+
+
+def test_smudge_filter_merges_nonconflicting_hook_edits(
+        in_git_dir, patch_dir, tmpdir,
+):
+    _crypt_filter(tmpdir)
+    with open('.gitattributes', 'w') as f:
+        f.write('secret filter=crypt\n')
+    with open('secret', 'w') as f:
+        f.write('alpha\nbeta\ngamma\n')
+    cmd_output('git', 'add', '.gitattributes', 'secret')
+    assert cmd_output('git', 'cat-file', '-p', ':secret')[1].startswith('\0')
+    with open('secret', 'w') as f:
+        f.write('alpha\nbeta\nGAMMA\n')
+
+    with staged_files_only(patch_dir):
+        with open('secret', 'rb') as f:
+            assert f.read() == b'alpha\nbeta\ngamma\n'
+        # hook auto-fix on a different line from the unstaged edit
+        with open('secret', 'w') as f:
+            f.write('ALPHA\nbeta\ngamma\n')
+
+    with open('secret', 'rb') as f:
+        assert f.read() == b'ALPHA\nbeta\nGAMMA\n'
+
+
+def test_smudge_filter_conflict_discards_hook_edits(
+        in_git_dir, patch_dir, tmpdir,
+):
+    _crypt_filter(tmpdir)
+    with open('.gitattributes', 'w') as f:
+        f.write('secret filter=crypt\n')
+    with open('secret', 'w') as f:
+        f.write('alpha\n')
+    cmd_output('git', 'add', '.gitattributes', 'secret')
+    assert cmd_output('git', 'cat-file', '-p', ':secret')[1].startswith('\0')
+    with open('secret', 'w') as f:
+        f.write('USER\n')
+
+    with staged_files_only(patch_dir):
+        with open('secret', 'w') as f:
+            f.write('HOOK\n')
+
+    with open('secret', 'rb') as f:
+        assert f.read() == b'USER\n'
+
+
+def test_text_smudge_filter_unstaged_restored(in_git_dir, patch_dir, tmpdir):
+    """A textual clean/smudge filter still round-trips through git apply."""
+    clean = tmpdir.join('clean.py')
+    smudge = tmpdir.join('smudge.py')
+    clean.write(
+        'import sys\n'
+        'sys.stdout.buffer.write(b"PFX\\n" + sys.stdin.buffer.read())\n',
+    )
+    smudge.write(
+        'import sys\n'
+        'data = sys.stdin.buffer.read()\n'
+        'prefix = b"PFX\\n"\n'
+        'if data.startswith(prefix):\n'
+        '    data = data[len(prefix):]\n'
+        'sys.stdout.buffer.write(data)\n',
+    )
+    py = shlex.quote(sys.executable)
+    cmd_output(
+        'git', 'config', 'filter.pfx.clean',
+        f'{py} {shlex.quote(clean.strpath)}',
+    )
+    cmd_output(
+        'git', 'config', 'filter.pfx.smudge',
+        f'{py} {shlex.quote(smudge.strpath)}',
+    )
+    cmd_output('git', 'config', 'filter.pfx.required', 'true')
+    with open('.gitattributes', 'w') as f:
+        f.write('plain filter=pfx\n')
+    with open('plain', 'w') as f:
+        f.write('hello\nworld\n')
+    cmd_output('git', 'add', '.gitattributes', 'plain')
+    assert cmd_output('git', 'cat-file', '-p', ':plain')[1].startswith('PFX\n')
+    with open('plain', 'w') as f:
+        f.write('hello\nWORLD\n')
+
+    with staged_files_only(patch_dir):
+        with open('plain', 'rb') as f:
+            assert f.read() == b'hello\nworld\n'
+
+    with open('plain', 'rb') as f:
+        assert f.read() == b'hello\nWORLD\n'
+
+
+def test_smudge_filter_restored_when_other_hunk_conflicts(
+        in_git_dir, patch_dir, tmpdir,
+):
+    """A conflicting normal hunk must not drop filtered unstaged bytes."""
+    _crypt_filter(tmpdir)
+    with open('.gitattributes', 'w') as f:
+        f.write('secret filter=crypt\n')
+    with open('secret', 'w') as f:
+        f.write('alpha\n')
+    with open('notes.txt', 'w') as f:
+        f.write('1\n2\n')
+    cmd_output('git', 'add', '.gitattributes', 'secret', 'notes.txt')
+    with open('secret', 'w') as f:
+        f.write('USER\n')
+    with open('notes.txt', 'w') as f:
+        f.write('a\n2\n')
+
+    with staged_files_only(patch_dir):
+        with open('notes.txt', 'w') as f:
+            f.write('b\n2\n')
+        with open('secret', 'w') as f:
+            f.write('HOOK\n')
+
+    with open('secret', 'rb') as f:
+        assert f.read() == b'USER\n'
+    with open('notes.txt', 'rb') as f:
+        assert f.read() == b'a\n2\n'
+
+
+@xfailif_windows  # pragma: win32 no cover
+def test_smudge_filter_executable_bit(in_git_dir, patch_dir, tmpdir):
+    _crypt_filter(tmpdir)
+    with open('.gitattributes', 'w') as f:
+        f.write('secret filter=crypt\n')
+    with open('secret', 'w') as f:
+        f.write('hello\n')
+    cmd_output('git', 'add', '.gitattributes', 'secret')
+
+    os.chmod('secret', 0o755)
+    with staged_files_only(patch_dir):
+        assert not os.stat('secret').st_mode & stat.S_IXUSR
+    assert os.stat('secret').st_mode & stat.S_IXUSR
+
+    # user changed contents only; a hook chmod should survive the merge
+    with open('secret', 'w') as f:
+        f.write('hello!\n')
+    os.chmod('secret', 0o644)
+    with staged_files_only(patch_dir):
+        os.chmod('secret', 0o755)
+    with open('secret', 'rb') as f:
+        assert f.read() == b'hello!\n'
+    assert os.stat('secret').st_mode & stat.S_IXUSR
